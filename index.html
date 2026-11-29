@@ -1878,6 +1878,10 @@ function setBackupToken(){
   if(v===null) return;
   const tok=v.trim();
   if(!tok){ toast('令牌不能为空'); return; }
+  if(!/^(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{40,})$/.test(tok)){
+    toast('⚠️ 粘贴的内容不是完整令牌（长度'+tok.length+'）\n复制没成功，请回 GitHub 重新点复制按钮');
+    return;
+  }
   toast('正在验证令牌…');
   const bak=S.settings.backupToken;
   S.settings.backupToken=tok;
@@ -1906,6 +1910,7 @@ async function ensureCloudGist(){
       S.settings.gistId=gid; save();
     }
     cloudBackup(true);
+    if(!S.settings.recoveryOffered){ S.settings.recoveryOffered=1; save(); setTimeout(offerRecoveryLink, 1200); }
   }catch(e){ toast('云端配置失败：'+(e.message||e)); }
 }
 function markCloudDirty(){
@@ -1933,8 +1938,11 @@ async function cloudBackup(silent){
     const cs=$('#cloud-status'); if(cs) cs.textContent='上次备份：'+new Date(S.settings.lastCloud).toLocaleTimeString();
     if(!silent) toast('已云端备份 ☁️');
   }catch(e){
-    if(!silent) toast('云端备份失败：'+(e.message||e));
     const msg=(e && e.message)||'';
+    if(/401|Bad credentials|bad credentials/i.test(msg)){
+      S.settings.backupToken=''; S.settings.gistId=''; save();
+      toast('令牌已失效，请重新设置（用复制按钮完整复制）');
+    } else if(!silent) toast('云端备份失败：'+msg);
     if(/fetch|超时|网络|Failed/i.test(msg) || (e && e.name==='TypeError')){
       setTimeout(()=>{ cloudDirty=true; cloudBackup(true); }, 4000);
     }
@@ -1954,6 +1962,10 @@ async function cloudRestore(timeout){
       const g=await ghApi('/gists/'+S.settings.gistId, {}, timeout||10000);
       content=g.files && g.files['rongchun.json'] && g.files['rongchun.json'].content;
     }catch(e1){
+      if(/401|Bad credentials|bad credentials/i.test((e1&&e1.message)||'')){
+        S.settings.backupToken=''; S.settings.gistId=''; save();
+        return 'bad-token';
+      }
       /* api.github.com 被墙 → 走 gist raw 地址兜底（不需要 api 域） */
       if(S.settings.ghLogin){
         try{
@@ -1969,8 +1981,28 @@ async function cloudRestore(timeout){
     S=mergeData(d); save(); initAll(); renderMsgs();
     toast('已从云端恢复记录 ☁️✓');
     return 'ok';
-  }catch(e){ return 'net-fail'; }
+  }catch(e){
+    if(/401|Bad credentials|bad credentials/i.test((e&&e.message)||'')){
+      S.settings.backupToken=''; S.settings.gistId=''; save();
+      return 'bad-token';
+    }
+    return 'net-fail';
+  }
 }
+function offerRecoveryLink(){
+  if(!S.settings.gistId || !S.settings.backupToken) return;
+  const u=location.origin+location.pathname+'#g='+S.settings.gistId+'&t='+encodeURIComponent(S.settings.backupToken);
+  try{ navigator.clipboard.writeText(u); }catch(e){}
+  const b=document.createElement('div');
+  b.style.cssText='position:fixed;left:50%;top:36%;transform:translate(-50%,-50%);z-index:99999;background:#fff;border:2px solid #f291ac;border-radius:14px;padding:16px;width:86%;box-shadow:0 8px 30px rgba(0,0,0,.28);text-align:center';
+  b.innerHTML='<div style="font-size:15px;font-weight:700;margin-bottom:8px">🔑 专属恢复链接已生成</div>'
+    +'<div style="font-size:11px;color:#888;margin-bottom:10px;line-height:1.7">① 已自动复制，立刻<b>粘贴到备忘录</b>存好（这是你的免死金牌，别删）<br>② 用 Edge 打开这个链接 → 共享 → <b>添加到主屏幕</b> → 删掉旧图标<br>③ 新图标自带令牌，iOS 再清数据也能自动满血复活</div>'
+    +'<div style="font-size:10px;word-break:break-all;background:#faf3f5;border-radius:8px;padding:8px;color:#c2536b;user-select:text;-webkit-user-select:text;max-height:100px;overflow:auto">'+u+'</div>'
+    +'<div style="font-size:10px;color:#bbb;margin-top:8px">链接 = 钥匙，别发给别人</div>'
+    +'<button style="margin-top:10px;background:#f291ac;color:#fff;border:none;border-radius:10px;padding:9px 30px;font-size:14px" onclick="this.parentElement.remove()">存好了</button>';
+  document.body.appendChild(b);
+}
+
 async function restoreFromCloudBtn(){
   if(!S.settings.backupToken){
     toast('本地数据被清了，先重新粘贴令牌，我会自动帮你恢复');
@@ -1981,6 +2013,7 @@ async function restoreFromCloudBtn(){
   const r=await cloudRestore(15000);
   if(r==='net-fail') toast('连不上 GitHub（网络被拦）。试试切换 WiFi/流量，或过几分钟再点');
   else if(r==='empty') toast('云端备份是空的：令牌可能换了账号，或从来没有备份成功过');
+  else if(r==='bad-token'){ toast('令牌失效已清除，请重新粘贴完整令牌'); setTimeout(()=>setBackupToken(),800); }
 }
 
 /* ================= 设置构建器 ================= */
@@ -2214,6 +2247,19 @@ function tsOf(raw){ try{ return (JSON.parse(raw).savedAt)||0; }catch(e){ return 
     if(lsRaw && tsOf(lsRaw) >= tsOf(best||'')) best = lsRaw;
   }
   if(best){ try{ S = mergeData(JSON.parse(best)); }catch(e){} }
+  /* 主屏幕恢复链接注入：令牌随身带，iOS 清数据后自动复活 */
+  try{
+    if(location.hash && location.hash.length>3){
+      const hp=new URLSearchParams(location.hash.slice(1));
+      let inj=false;
+      if(hp.get('t')){ S.settings.backupToken=hp.get('t'); inj=true; }
+      if(hp.get('g')){ S.settings.gistId=hp.get('g'); inj=true; }
+      if(inj){
+        try{ history.replaceState(null,'',location.pathname+location.search); }catch(e){}
+        if(S.settings.gistId) S.settings.recoveryOffered=1;
+      }
+    }
+  }catch(e){}
   if(!best){
     if(S.settings.backupToken){ try{ cloudRestore(8000).then(r=>{ if(r==='ok') toast('本地数据被清了，已从云端自动找回 ☁️'); }); }catch(e){} }
     else setTimeout(()=>toast('本地记录被系统清空。到「设置→数据」重新粘贴令牌即可从云端找回 ☁️'), 2600);
