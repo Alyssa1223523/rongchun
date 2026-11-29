@@ -1874,9 +1874,11 @@ async function ghApi(path, opts={}, timeout=10000){
   } finally { clearTimeout(to); }
 }
 function setBackupToken(){
-  const v=prompt('粘贴 GitHub Token（classic 版，勾 gist）：\n\n正确姿势：在 GitHub 令牌页面点「复制」小图标再粘过来。', S.settings.backupToken||'');
+  const v=prompt('粘贴 GitHub Token 或整条恢复链接（会自动提取）：\n\n恢复链接在你备忘录里，整条粘过来就行。', S.settings.backupToken||'');
   if(v===null) return;
-  const tok=v.trim();
+  let tok=(v||'').trim();
+  const lm=tok.match(/[?#&]t=([^&\s]+)/);
+  if(lm) tok=decodeURIComponent(lm[1]).trim();
   if(!tok){ toast('令牌不能为空'); return; }
   if(!/^(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{40,})$/.test(tok)){
     toast('⚠️ 粘贴的内容不是完整令牌（长度'+tok.length+'）\n复制没成功，请回 GitHub 重新点复制按钮');
@@ -1931,6 +1933,21 @@ async function cloudBackup(silent){
       data=JSON.stringify(payload);
       if(!silent) toast('相册照片过大，本次未备份照片');
     }
+    /* 防空壳覆盖：本地没记录时，绝不允许把空数据盖到云端的真存档上 */
+    if((S.msgs||[]).length<3){
+      try{
+        const g=await ghApi('/gists/'+S.settings.gistId, {}, 10000);
+        const c=g.files && g.files['rongchun.json'] && g.files['rongchun.json'].content;
+        if(c && c.length>50){
+          const d=JSON.parse(c);
+          if((d.msgs||[]).length>=3){
+            cloudDirty=false;
+            if(!silent) toast('本地记录为空，已跳过备份以保护云端存档');
+            return;
+          }
+        }
+      }catch(e){}
+    }
     cloudSyncing=true;
     await ghApi('/gists/'+S.settings.gistId, {method:'PATCH', body:JSON.stringify({files:{'rongchun.json':{content:data}}})}, 30000);
     cloudDirty=false; S.settings.lastCloud=Date.now(); save();
@@ -1978,8 +1995,16 @@ async function cloudRestore(timeout){
     if(!content || content.length<50) return 'empty';
     const d=JSON.parse(content);
     if(!d || d.app!=='rongchun' || !d.settings) return 'empty';
+    /* 云端是空壳（备份那一刻 app 已被清空），绝不允许它盖掉本地真数据 */
+    if((d.msgs||[]).length<3 && (S.msgs||[]).length>=3){
+      return 'empty-shell';
+    }
     S=mergeData(d); save(); initAll(); renderMsgs();
-    toast('已从云端恢复记录 ☁️✓');
+    if((d.msgs||[]).length<3){
+      toast('⚠️ 云端备份是空壳（备份那一刻记录已被清空），没恢复到聊天内容');
+    } else {
+      toast('已从云端恢复 '+d.msgs.length+' 条记录 ☁️✓');
+    }
     return 'ok';
   }catch(e){
     if(/401|Bad credentials|bad credentials/i.test((e&&e.message)||'')){
@@ -1995,8 +2020,8 @@ function offerRecoveryLink(){
   try{ navigator.clipboard.writeText(u); }catch(e){}
   const b=document.createElement('div');
   b.style.cssText='position:fixed;left:50%;top:36%;transform:translate(-50%,-50%);z-index:99999;background:#fff;border:2px solid #f291ac;border-radius:14px;padding:16px;width:86%;box-shadow:0 8px 30px rgba(0,0,0,.28);text-align:center';
-  b.innerHTML='<div style="font-size:15px;font-weight:700;margin-bottom:8px">🔑 专属恢复链接已生成</div>'
-    +'<div style="font-size:11px;color:#888;margin-bottom:10px;line-height:1.7">① 已自动复制，立刻<b>粘贴到备忘录</b>存好（这是你的免死金牌，别删）<br>② 用 Edge 打开这个链接 → 共享 → <b>添加到主屏幕</b> → 删掉旧图标<br>③ 新图标自带令牌，iOS 再清数据也能自动满血复活</div>'
+  b.innerHTML='<div style="font-size:15px;font-weight:700;margin-bottom:8px">🔑 你的恢复链接已生成</div>'
+    +'<div style="font-size:11px;color:#888;margin-bottom:10px;line-height:1.7">① 已自动复制，立刻<b>粘贴到备忘录</b>存好（别删）<br>② 以后数据被清：设置 → GitHub 备份令牌 → <b>整条粘贴这个链接</b><br>③ 令牌自动提取，记录自动从云端回来</div>'
     +'<div style="font-size:10px;word-break:break-all;background:#faf3f5;border-radius:8px;padding:8px;color:#c2536b;user-select:text;-webkit-user-select:text;max-height:100px;overflow:auto">'+u+'</div>'
     +'<div style="font-size:10px;color:#bbb;margin-top:8px">链接 = 钥匙，别发给别人</div>'
     +'<button style="margin-top:10px;background:#f291ac;color:#fff;border:none;border-radius:10px;padding:9px 30px;font-size:14px" onclick="this.parentElement.remove()">存好了</button>';
@@ -2013,6 +2038,7 @@ async function restoreFromCloudBtn(){
   const r=await cloudRestore(15000);
   if(r==='net-fail') toast('连不上 GitHub（网络被拦）。试试切换 WiFi/流量，或过几分钟再点');
   else if(r==='empty') toast('云端备份是空的：令牌可能换了账号，或从来没有备份成功过');
+  else if(r==='empty-shell') toast('云端只有空备份。抢救方法：打开本地旧版→全量导出→回到这里全量导入');
   else if(r==='bad-token'){ toast('令牌失效已清除，请重新粘贴完整令牌'); setTimeout(()=>setBackupToken(),800); }
 }
 
