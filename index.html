@@ -627,7 +627,7 @@ function idbGet(){ return new Promise(res=>{ if(!idb) return res(null);
     rq.onsuccess=()=>res(rq.result||null); rq.onerror=()=>res(null); }catch(e){ res(null); } }); }
 
 /* 每次保存：同步写 localStorage 日志（保底）+ 延迟写 IndexedDB（主仓库），按时间戳取新 */
-function save(){ S.savedAt=Date.now(); journal(); clearTimeout(saveDeb); saveDeb=setTimeout(flushIDB,250); }
+function save(){ S.savedAt=Date.now(); journal(); clearTimeout(saveDeb); saveDeb=setTimeout(flushIDB,250); markCloudDirty(); }
 function journal(){ try{ localStorage.setItem('simtalk_j', JSON.stringify(S)); }
   catch(e){ try{ localStorage.removeItem('simtalk_v1');   // 清旧版遗留腾空间
     localStorage.setItem('simtalk_j', JSON.stringify(S)); }catch(e2){} } }
@@ -1852,6 +1852,88 @@ const _bindBook=()=>{
 };
 _bindAlbum(); _bindBook();
 
+
+/* ================= GitHub Gist 云端自动备份 ================= */
+var cloudTimer=null, cloudDirty=false;
+async function ghApi(path, opts={}, timeout=10000){
+  const ctrl=new AbortController(); const to=setTimeout(()=>ctrl.abort(), timeout);
+  try{
+    const r=await fetch('https://api.github.com'+path, Object.assign({}, opts, {
+      signal: ctrl.signal,
+      headers: Object.assign({ 'Authorization':'Bearer '+S.settings.backupToken, 'Content-Type':'application/json', 'Accept':'application/vnd.github+json' }, opts.headers||{})
+    }));
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    return await r.json();
+  } finally { clearTimeout(to); }
+}
+function setBackupToken(){
+  const v=prompt('粘贴 GitHub Token（需勾选 gist 权限）：', S.settings.backupToken||'');
+  if(v===null) return;
+  S.settings.backupToken=v.trim(); save();
+  toast('正在配置云端备份…');
+  ensureCloudGist();
+}
+async function ensureCloudGist(){
+  if(!S.settings.backupToken) return;
+  try{
+    let gid=S.settings.gistId;
+    if(!gid){
+      const list=await ghApi('/gists');
+      const found=(list||[]).find(g=>g.description==='rongchun-backup');
+      if(found) gid=found.id;
+      else{
+        const g=await ghApi('/gists',{method:'POST',body:JSON.stringify({description:'rongchun-backup',public:false,files:{'rongchun.json':{content:'{}'}}})});
+        gid=g.id;
+      }
+      S.settings.gistId=gid; save();
+    }
+    cloudBackup(true);
+  }catch(e){ toast('云端配置失败：'+(e.message||e)); }
+}
+function markCloudDirty(){
+  if(!S.settings.backupToken) return;
+  cloudDirty=true;
+  clearTimeout(cloudTimer);
+  cloudTimer=setTimeout(()=>cloudBackup(), 20000);
+}
+async function cloudBackup(silent){
+  if(!S.settings.backupToken||!S.settings.gistId) return;
+  if(!cloudDirty && !silent) return;
+  try{
+    const payload={app:'rongchun',v:1,ts:Date.now(),settings:S.settings,msgs:S.msgs.slice(-8000),album:S.album||[],profile:S.profile,weibo:S.weibo};
+    let data=JSON.stringify(payload);
+    if(data.length>7000000){
+      payload.album=[];
+      data=JSON.stringify(payload);
+      if(!silent) toast('相册照片过大，本次未备份照片');
+    }
+    await ghApi('/gists/'+S.settings.gistId, {method:'PATCH', body:JSON.stringify({files:{'rongchun.json':{content:data}}})}, 30000);
+    cloudDirty=false; S.settings.lastCloud=Date.now(); save();
+    if(!silent) toast('已云端备份 ☁️');
+  }catch(e){ if(!silent) toast('云端备份失败：'+(e.message||e)); }
+}
+function cloudBackupNow(){ cloudDirty=true; cloudBackup(); }
+async function cloudRestore(timeout){
+  if(!S.settings.backupToken) return false;
+  try{
+    if(!S.settings.gistId) await ensureCloudGist();
+    if(!S.settings.gistId) return false;
+    const g=await ghApi('/gists/'+S.settings.gistId, {}, timeout||10000);
+    const content=g.files && g.files['rongchun.json'] && g.files['rongchun.json'].content;
+    if(!content || content.length<50) return false;
+    const d=JSON.parse(content);
+    if(!d || d.app!=='rongchun' || !d.settings) return false;
+    S=mergeData(d); save(); initAll(); renderMsgs();
+    toast('已从云端恢复记录 ☁️✓');
+    return true;
+  }catch(e){ return false; }
+}
+async function restoreFromCloudBtn(){
+  toast('正在从云端恢复…');
+  const okR=await cloudRestore(15000);
+  if(!okR) toast('云端没有可恢复的备份（或网络不通）');
+}
+
 /* ================= 设置构建器 ================= */
 function sw(key,label,sub){ return `<div class="set-item"><div class="lab">${label}${sub?`<small>${sub}</small>`:''}</div>
   <div class="sw ${S.settings[key]?'on':''}" data-k="${key}"></div></div>`; }
@@ -1930,6 +2012,12 @@ function renderSettings(){
       <button class="mini-btn" onclick="exportAll()">导出</button></div>
     <div class="set-item"><div class="lab">全量导入</div>
       <button class="mini-btn" onclick="importAll()">导入</button></div>
+    <div class="set-item"><div class="lab">GitHub 备份令牌<small>云端自动备份，专治 iOS 清数据</small></div>
+      <button class="mini-btn" onclick="setBackupToken()">${S.settings.backupToken?'已设置':'设置'}</button></div>
+    <div class="set-item"><div class="lab">云端备份<small>${S.settings.backupToken?('上次备份：'+(S.settings.lastCloud?new Date(S.settings.lastCloud).toLocaleString():'还没有')):'配置令牌后自动开启'}</small></div>
+      <button class="mini-btn" onclick="cloudBackupNow()">立即备份</button></div>
+    <div class="set-item"><div class="lab">从云端恢复<small>本地数据丢失时一键找回</small></div>
+      <button class="mini-btn" onclick="restoreFromCloudBtn()">恢复</button></div>
     <div class="set-item"><div class="lab">重置所有数据<small>恢复出厂状态</small></div>
       <button class="mini-btn" style="border-color:#a33;color:#a33" onclick="resetAll()">重置</button></div>
     <input type="file" id="all-file" accept=".json" style="display:none" onchange="allFileChange(event)">
@@ -2077,6 +2165,7 @@ function tsOf(raw){ try{ return (JSON.parse(raw).savedAt)||0; }catch(e){ return 
     if(lsRaw && tsOf(lsRaw) >= tsOf(best||'')) best = lsRaw;
   }
   if(best){ try{ S = mergeData(JSON.parse(best)); }catch(e){} }
+  if(!best){ try{ cloudRestore(8000).then(okR=>{ if(okR) toast('本地数据被清了，已从云端自动找回 ☁️'); }); }catch(e){} }
   try{ localStorage.removeItem('simtalk_v1'); }catch(e){}   // 旧版遗留清理
   /* 字体迁移：旧的在线字体地址弃用，统一用内置本地字体 */
   try{ if(S.settings && S.settings.fontUrl && S.settings.fontUrl.indexOf('lnjubao')>=0){
@@ -2085,7 +2174,8 @@ function tsOf(raw){ try{ return (JSON.parse(raw).savedAt)||0; }catch(e){ return 
   boot();
   /* iOS 杀后台兜底：切后台/关页瞬间强制同步落盘 */
   const flushNow=()=>{ try{ journal(); }catch(e){}
-    try{ if(idb){ const tx=idb.transaction('kv','readwrite'); tx.objectStore('kv').put(JSON.stringify(S),'s'); } }catch(e){} };
+    try{ if(idb){ const tx=idb.transaction('kv','readwrite'); tx.objectStore('kv').put(JSON.stringify(S),'s'); } }catch(e){}
+    try{ cloudDirty=true; cloudBackup(true); }catch(e){} };
   window.addEventListener('pagehide', flushNow);
   document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState==='hidden') flushNow(); });
   /* 申请持久化存储权限，尽量不被系统清理 */
