@@ -1881,7 +1881,8 @@ function setBackupToken(){
   toast('正在验证令牌…');
   const bak=S.settings.backupToken;
   S.settings.backupToken=tok;
-  ghApi('/user',{},12000).then(async ()=>{
+  ghApi('/user',{},12000).then(async (u)=>{
+    if(u && u.login){ S.settings.ghLogin=u.login; save(); }
     toast('令牌有效 ✓ 正在初始化云端…');
     await ensureCloudGist();
     if((S.msgs||[]).length<3){ toast('检测到本地数据丢失，正在自动恢复…'); cloudRestore(15000); }
@@ -1941,24 +1942,34 @@ async function cloudBackup(silent){
 }
 function cloudBackupNow(){ cloudDirty=true; cloudBackup(); }
 async function cloudRestore(timeout){
-  if(!S.settings.backupToken) return false;
+  if(!S.settings.backupToken) return 'no-token';
   try{
     if(!S.settings.gistId) await ensureCloudGist();
-    if(!S.settings.gistId) return false;
-    let g=null;
-    try{ g=await ghApi('/gists/'+S.settings.gistId, {}, timeout||10000); }
-    catch(e1){
-      await new Promise(r=>setTimeout(r,3000));
-      g=await ghApi('/gists/'+S.settings.gistId, {}, 20000);
+    if(!S.settings.gistId) return 'empty';
+    if(!S.settings.ghLogin){
+      try{ const u=await ghApi('/user',{},8000); if(u&&u.login){ S.settings.ghLogin=u.login; save(); } }catch(e){}
     }
-    const content=g.files && g.files['rongchun.json'] && g.files['rongchun.json'].content;
-    if(!content || content.length<50) return false;
+    let content=null;
+    try{
+      const g=await ghApi('/gists/'+S.settings.gistId, {}, timeout||10000);
+      content=g.files && g.files['rongchun.json'] && g.files['rongchun.json'].content;
+    }catch(e1){
+      /* api.github.com 被墙 → 走 gist raw 地址兜底（不需要 api 域） */
+      if(S.settings.ghLogin){
+        try{
+          const rr=await fetch('https://gist.githubusercontent.com/'+S.settings.ghLogin+'/'+S.settings.gistId+'/raw/rongchun.json?r='+Date.now(), {cache:'no-store'});
+          if(rr.ok) content=await rr.text();
+        }catch(e2){}
+      }
+      if(content==null) return 'net-fail';
+    }
+    if(!content || content.length<50) return 'empty';
     const d=JSON.parse(content);
-    if(!d || d.app!=='rongchun' || !d.settings) return false;
+    if(!d || d.app!=='rongchun' || !d.settings) return 'empty';
     S=mergeData(d); save(); initAll(); renderMsgs();
     toast('已从云端恢复记录 ☁️✓');
-    return true;
-  }catch(e){ return false; }
+    return 'ok';
+  }catch(e){ return 'net-fail'; }
 }
 async function restoreFromCloudBtn(){
   if(!S.settings.backupToken){
@@ -1967,8 +1978,9 @@ async function restoreFromCloudBtn(){
     return;
   }
   toast('正在从云端恢复…');
-  const okR=await cloudRestore(15000);
-  if(!okR) toast('恢复失败：云端为空或网络不通，换个网络再试');
+  const r=await cloudRestore(15000);
+  if(r==='net-fail') toast('连不上 GitHub（网络被拦）。试试切换 WiFi/流量，或过几分钟再点');
+  else if(r==='empty') toast('云端备份是空的：令牌可能换了账号，或从来没有备份成功过');
 }
 
 /* ================= 设置构建器 ================= */
@@ -2203,7 +2215,7 @@ function tsOf(raw){ try{ return (JSON.parse(raw).savedAt)||0; }catch(e){ return 
   }
   if(best){ try{ S = mergeData(JSON.parse(best)); }catch(e){} }
   if(!best){
-    if(S.settings.backupToken){ try{ cloudRestore(8000).then(okR=>{ if(okR) toast('本地数据被清了，已从云端自动找回 ☁️'); }); }catch(e){} }
+    if(S.settings.backupToken){ try{ cloudRestore(8000).then(r=>{ if(r==='ok') toast('本地数据被清了，已从云端自动找回 ☁️'); }); }catch(e){} }
     else setTimeout(()=>toast('本地记录被系统清空。到「设置→数据」重新粘贴令牌即可从云端找回 ☁️'), 2600);
   }
   try{ localStorage.removeItem('simtalk_v1'); }catch(e){}   // 旧版遗留清理
