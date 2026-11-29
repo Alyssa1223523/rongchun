@@ -1862,16 +1862,32 @@ async function ghApi(path, opts={}, timeout=10000){
       signal: ctrl.signal,
       headers: Object.assign({ 'Authorization':'Bearer '+S.settings.backupToken, 'Content-Type':'application/json', 'Accept':'application/vnd.github+json' }, opts.headers||{})
     }));
-    if(!r.ok) throw new Error('HTTP '+r.status);
+    if(!r.ok){
+      let m='HTTP '+r.status;
+      try{ const d=await r.json(); if(d&&d.message) m=d.message; }catch(e){}
+      throw new Error(m);
+    }
     return await r.json();
+  } catch(e){
+    if(e && e.name==='AbortError') throw new Error('网络超时，连不上 GitHub');
+    throw e;
   } finally { clearTimeout(to); }
 }
 function setBackupToken(){
-  const v=prompt('粘贴 GitHub Token（需勾选 gist 权限）：', S.settings.backupToken||'');
+  const v=prompt('粘贴 GitHub Token（classic 版，勾 gist）：\n\n正确姿势：在 GitHub 令牌页面点「复制」小图标再粘过来。', S.settings.backupToken||'');
   if(v===null) return;
-  S.settings.backupToken=v.trim(); save();
-  toast('正在配置云端备份…');
-  ensureCloudGist();
+  const tok=v.trim();
+  if(!tok){ toast('令牌不能为空'); return; }
+  toast('正在验证令牌…');
+  const bak=S.settings.backupToken;
+  S.settings.backupToken=tok;
+  ghApi('/user',{},12000).then(()=>{
+    toast('令牌有效 ✓ 正在初始化云端…');
+    ensureCloudGist();
+  }).catch(e=>{
+    S.settings.backupToken=bak; save();
+    toast('令牌验证失败：'+e.message);
+  });
 }
 async function ensureCloudGist(){
   if(!S.settings.backupToken) return;
@@ -1897,7 +1913,8 @@ function markCloudDirty(){
   cloudTimer=setTimeout(()=>cloudBackup(), 20000);
 }
 async function cloudBackup(silent){
-  if(!S.settings.backupToken||!S.settings.gistId) return;
+  if(!S.settings.backupToken){ if(!silent) toast('请先在「GitHub 备份令牌」里设置'); return; }
+  if(!S.settings.gistId){ if(!silent) toast('云端还没初始化，稍等或重新设置令牌'); return; }
   if(!cloudDirty && !silent) return;
   try{
     const payload={app:'rongchun',v:1,ts:Date.now(),settings:S.settings,msgs:S.msgs.slice(-8000),album:S.album||[],profile:S.profile,weibo:S.weibo};
@@ -1909,6 +1926,8 @@ async function cloudBackup(silent){
     }
     await ghApi('/gists/'+S.settings.gistId, {method:'PATCH', body:JSON.stringify({files:{'rongchun.json':{content:data}}})}, 30000);
     cloudDirty=false; S.settings.lastCloud=Date.now(); save();
+    const bt=$('#btn-token'); if(bt) bt.textContent='已设置';
+    const cs=$('#cloud-status'); if(cs) cs.textContent='上次备份：'+new Date(S.settings.lastCloud).toLocaleTimeString();
     if(!silent) toast('已云端备份 ☁️');
   }catch(e){ if(!silent) toast('云端备份失败：'+(e.message||e)); }
 }
@@ -2013,8 +2032,8 @@ function renderSettings(){
     <div class="set-item"><div class="lab">全量导入</div>
       <button class="mini-btn" onclick="importAll()">导入</button></div>
     <div class="set-item"><div class="lab">GitHub 备份令牌<small>云端自动备份，专治 iOS 清数据</small></div>
-      <button class="mini-btn" onclick="setBackupToken()">${S.settings.backupToken?'已设置':'设置'}</button></div>
-    <div class="set-item"><div class="lab">云端备份<small>${S.settings.backupToken?('上次备份：'+(S.settings.lastCloud?new Date(S.settings.lastCloud).toLocaleString():'还没有')):'配置令牌后自动开启'}</small></div>
+      <button class="mini-btn" id="btn-token" onclick="setBackupToken()">${S.settings.backupToken?'已设置':'设置'}</button></div>
+    <div class="set-item"><div class="lab">云端备份<small id="cloud-status">${S.settings.backupToken?('上次备份：'+(S.settings.lastCloud?new Date(S.settings.lastCloud).toLocaleString():'还没有')):'配置令牌后自动开启'}</small></div>
       <button class="mini-btn" onclick="cloudBackupNow()">立即备份</button></div>
     <div class="set-item"><div class="lab">从云端恢复<small>本地数据丢失时一键找回</small></div>
       <button class="mini-btn" onclick="restoreFromCloudBtn()">恢复</button></div>
